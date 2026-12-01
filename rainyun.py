@@ -2996,6 +2996,23 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
                     continue
             return None, False
 
+        def new_ui_checkin_completion():
+            try:
+                status_text = driver.find_element(
+                    By.CSS_SELECTOR, ".daily-check-in__status").text.strip()
+            except Exception:
+                status_text = ""
+            if "已领取" in status_text:
+                return status_text
+            try:
+                task_text = driver.find_element(By.CSS_SELECTOR, NEW_TASK_TITLE_CSS).text.strip()
+            except Exception:
+                try:
+                    task_text = driver.find_element(By.CSS_SELECTOR, NEW_TASK_CSS).text.strip()
+                except Exception:
+                    task_text = ""
+            return task_text if "已完成" in task_text else ""
+
         # eager 策略下 safe_get 返回较早，任务列表靠 XHR 填充可能滞后；
         # 等不到就刷新积分页再试一次，仍没有才判失败
         earn, is_new_ui = locate_checkin_task()
@@ -3078,20 +3095,11 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
             while time.time() < poll_deadline:
                 time.sleep(3)
                 if is_new_ui:
-                    try:
-                        status_text = driver.find_element(
-                            By.CSS_SELECTOR, ".daily-check-in__status").text.strip()
-                    except Exception:
-                        status_text = ""
-                    if "已领取" in status_text:
-                        logger_adapter.info(f"签到确认成功（{escape_log_text(status_text)}）")
-                        break
-                    try:
-                        new_text = driver.find_element(By.CSS_SELECTOR, NEW_TASK_CSS).text.strip()
-                    except Exception:
-                        new_text = ""
-                    if "已完成" in new_text:
-                        logger_adapter.info("按钮已变为“已完成”，签到确认成功")
+                    completion = new_ui_checkin_completion()
+                    if completion:
+                        logger_adapter.info(
+                            f"签到确认成功（{escape_log_text(completion)}）"
+                        )
                         break
                 else:
                     try:
@@ -3119,9 +3127,33 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
                 logger_adapter.warning("等待签到完成中...")
             else:
                 if not captcha_done:
-                    # 既没处理验证码也没确认“已领取/已完成”，奖励必然未领取，抛错走重试
-                    raise TimeoutException("轮询 60 秒未确认签到完成（验证码未触发且未见已领取）")
-                logger_adapter.warning("轮询等待签到完成超时（60秒），验证码已通过，继续后续流程")
+                    if is_new_ui:
+                        # 页面可能未及时刷新签到状态；重新读取服务端状态，只有明确完成才算成功。
+                        logger_adapter.warning("签到状态尚未确认，刷新积分页核实最终状态...")
+                        safe_get(driver, "https://app.rainyun.com/account/reward/earn")
+                        try:
+                            completion = WebDriverWait(driver, 15).until(
+                                lambda _: new_ui_checkin_completion() or False
+                            )
+                        except TimeoutException:
+                            completion = ""
+                        if completion:
+                            logger_adapter.info(
+                                f"刷新后确认签到成功（{escape_log_text(completion)}）"
+                            )
+                        else:
+                            raise TimeoutException(
+                                "轮询 60 秒未确认签到完成（验证码未触发且未见已领取）"
+                            )
+                    else:
+                        # 既没处理验证码也没确认“已领取/已完成”，奖励必然未领取，抛错走重试
+                        raise TimeoutException(
+                            "轮询 60 秒未确认签到完成（验证码未触发且未见已领取）"
+                        )
+                if captcha_done:
+                    logger_adapter.warning(
+                        "轮询等待签到完成超时（60秒），验证码已通过，继续后续流程"
+                    )
         else:
             # 命中 已完成/已领取 才按已签到跳过；文案未识别说明前端变版、状态未知——
             # 宁可失败重试并推送失败通知（吵闹但不会无声漏签），也不赌“它应该已签”。
